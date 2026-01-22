@@ -1,0 +1,133 @@
+.log-viewer-overlay {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background: rgba(0, 0, 0, 0.7);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 2000;
+  padding: 20px;
+}
+
+.log-viewer-window {
+  background: #1e1e1e;
+  border-radius: 8px;
+  width: 100%;
+  max-width: 900px;
+  max-height: 80vh;
+  display: flex;
+  flex-direction: column;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5);
+  border: 1px solid #333;
+}
+
+.log-viewer-header {
+  background: #2d2d2d;
+  padding: 12px 16px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  border-bottom: 1px solid #444;
+  border-radius: 8px 8px 0 0;
+}
+
+.log-viewer-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #e0e0e0;
+  font-size: 14px;
+  font-weight: 500;
+  font-family: 'Courier New', monospace;
+}
+
+.log-viewer-icon {
+  color: #4ade80;
+  font-weight: bold;
+}
+
+.log-viewer-controls {
+  display: flex;
+  gap: 8px;
+}
+
+.log-viewer-btn {
+  background: #3d3d3d;
+  border: 1px solid #555;
+  color: #e0e0e0;
+  border-radius: 4px;
+  padding: 4px 10px;
+  font-size: 16px;
+  cursor: pointer;
+  transition: all 0.2s;
+  font-family: monospace;
+}
+
+.log-viewer-btn:hover {
+  background: #4d4d4d;
+  border-color: #666;
+}
+
+.log-viewer-close {
+  color: #ef4444;
+}
+
+.log-viewer-close:hover {
+  background: #5d3d3d;
+  border-color: #ef4444;
+}
+
+.log-viewer-content {
+  flex: 1;
+  overflow: auto;
+  background: #1e1e1e;
+  padding: 0;
+  position: relative;
+}
+
+.log-viewer-loading,
+.log-viewer-empty,
+.log-viewer-error {
+  padding: 20px;
+  text-align: center;
+  color: #888;
+  font-family: 'Courier New', monospace;
+}
+
+.log-viewer-error {
+  color: #ef4444;
+}
+
+.log-viewer-logs {
+  margin: 0;
+  padding: 16px;
+  color: #d4d4d4;
+  font-family: 'Courier New', monospace;
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-wrap: break-word;
+  background: #1e1e1e;
+  min-height: 100%;
+}
+
+/* Terminal-style scrollbar */
+.log-viewer-content::-webkit-scrollbar {
+  width: 10px;
+}
+
+.log-viewer-content::-webkit-scrollbar-track {
+  background: #2d2d2d;
+}
+
+.log-viewer-content::-webkit-scrollbar-thumb {
+  background: #555;
+  border-radius: 5px;
+}
+
+.log-viewer-content::-webkit-scrollbar-thumb:hover {
+  background: #666;
+}
