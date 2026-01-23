@@ -5,11 +5,13 @@ Uses natural language instructions to scrape public data and create datasets
 import json
 import asyncio
 import logging
+import os
 from typing import Dict, List, Optional, Any
 from pathlib import Path
 from datetime import datetime
 import uuid
 import re
+import ipaddress
 
 import httpx
 from bs4 import BeautifulSoup
@@ -20,6 +22,66 @@ from services.training_service import TrainingService
 from models.instance import Instance
 
 logger = logging.getLogger(__name__)
+
+# Security: Blocked URL schemes and networks for SSRF protection
+BLOCKED_SCHEMES = {'file', 'gopher', 'jar', 'ftp', 'data'}
+BLOCKED_NETWORKS = [
+    ipaddress.IPv4Network('127.0.0.0/8'),      # localhost
+    ipaddress.IPv4Network('10.0.0.0/8'),         # private
+    ipaddress.IPv4Network('172.16.0.0/12'),      # private
+    ipaddress.IPv4Network('192.168.0.0/16'),    # private
+    ipaddress.IPv4Network('169.254.0.0/16'),    # link-local
+    ipaddress.IPv4Network('0.0.0.0/8'),        # invalid
+]
+BLOCKED_HOSTNAMES = {'localhost', '127.0.0.1', '0.0.0.0', '::1'}
+
+
+def validate_url(url: str) -> bool:
+    """
+    Validate URL to prevent SSRF attacks
+    Returns True if URL is safe, False otherwise
+    """
+    try:
+        parsed = urlparse(url)
+        
+        # Only allow HTTP/HTTPS
+        if parsed.scheme.lower() not in {'http', 'https'}:
+            logger.warning(f"Blocked URL with scheme: {parsed.scheme}")
+            return False
+        
+        # Block localhost hostnames
+        hostname = parsed.hostname
+        if not hostname:
+            return False
+        
+        hostname_lower = hostname.lower()
+        if hostname_lower in BLOCKED_HOSTNAMES:
+            logger.warning(f"Blocked localhost hostname: {hostname}")
+            return False
+        
+        # Check if hostname is an IP address
+        try:
+            host_ip = ipaddress.ip_address(hostname)
+            
+            # Block private/internal IP ranges
+            for network in BLOCKED_NETWORKS:
+                if host_ip in network:
+                    logger.warning(f"Blocked private IP: {host_ip}")
+                    return False
+        except ValueError:
+            # Not an IP address, check if it's a valid domain
+            # Allow public domains
+            pass
+        
+        # Block URLs with credentials
+        if parsed.username or parsed.password:
+            logger.warning("Blocked URL with credentials")
+            return False
+        
+        return True
+    except Exception as e:
+        logger.error(f"Error validating URL {url}: {e}")
+        return False
 
 
 class ScrapingService:
@@ -207,10 +269,20 @@ Only respond with valid JSON, no additional text."""
         max_items: Optional[int] = None
     ) -> List[Dict[str, Any]]:
         """
-        Scrape data from a single URL
+        Scrape data from a single URL with SSRF protection
         """
+        # Security: Validate URL to prevent SSRF
+        if not validate_url(url):
+            logger.error(f"Blocked potentially dangerous URL: {url}")
+            raise ValueError(f"URL is not allowed for security reasons: {url}")
+        
         try:
-            async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+            # Security: Limit redirects and timeout
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(30.0, connect=10.0),
+                follow_redirects=True,
+                max_redirects=5  # Limit redirects
+            ) as client:
                 headers = {
                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
                 }
@@ -311,10 +383,27 @@ Only respond with valid JSON, no additional text."""
             if not urls:
                 raise ValueError("No URLs found in scraping plan. Please provide specific URLs in your instructions.")
             
-            for url in urls:
+            # Security: Limit number of URLs to prevent abuse
+            MAX_URLS = int(os.getenv("MAX_SCRAPING_URLS", "10"))
+            urls_to_scrape = urls[:MAX_URLS]
+            
+            if len(urls) > MAX_URLS:
+                logger.warning(f"Limited scraping to {MAX_URLS} URLs (requested {len(urls)})")
+            
+            for url in urls_to_scrape:
+                # Security: Validate URL before scraping
+                if not validate_url(url):
+                    logger.warning(f"Skipping blocked URL: {url}")
+                    continue
+                
                 logger.info(f"Scraping URL: {url}")
-                data = await cls.scrape_url(url, selectors, fields, filters, max_items)
-                all_data.extend(data)
+                try:
+                    data = await cls.scrape_url(url, selectors, fields, filters, max_items)
+                    all_data.extend(data)
+                except ValueError as e:
+                    # URL validation failed
+                    logger.warning(f"Skipping URL due to security check: {e}")
+                    continue
                 
                 # Limit total items
                 if len(all_data) >= max_items:
