@@ -96,7 +96,7 @@ class OrchestrationService:
         """Build Docker container configuration"""
         container_name = cls._get_container_name(instance)
         
-        # Base configuration
+        # Base configuration with security hardening
         config = {
             "image": "ollama/ollama:latest",
             "name": container_name,
@@ -107,18 +107,35 @@ class OrchestrationService:
                 **instance.config.environment
             },
             "restart_policy": {"Name": "unless-stopped"},
+            # Security: Run as non-root user (if image supports it)
+            # Note: Ollama image may require root, so this is optional
+            # "user": "1000:1000",
+            # Security: Drop all capabilities and add only what's needed
+            "cap_drop": ["ALL"],
+            # Security: Prevent privilege escalation
+            "security_opt": ["no-new-privileges:true"],
         }
         
         # Add memory limit if specified
         if instance.config.memory_limit:
             config["mem_limit"] = instance.config.memory_limit
         
+        # Add CPU limits for resource protection
+        # Default: 50% of one CPU core
+        config["cpu_quota"] = 50000  # 50% of CPU
+        config["cpu_period"] = 100000
+        
         # Add volumes if specified, otherwise use default or custom model persistence
         from pathlib import Path
+        
+        # Safe base directory for storage
+        SAFE_BASE_DIR = Path.home() / ".ollama-orchestrator"
+        SAFE_BASE_DIR = SAFE_BASE_DIR.resolve()
         
         if instance.config.volumes:
             # User-specified volumes (format: list of "host_path:container_path" strings)
             # or dict format {host_path: {bind: container_path, mode: "rw"}}
+            # Note: Volume validation should be added here in production
             if isinstance(instance.config.volumes, list):
                 config["volumes"] = instance.config.volumes
             else:
@@ -126,11 +143,25 @@ class OrchestrationService:
         else:
             # Use custom storage path if specified, otherwise use default
             if instance.config.custom_storage_path:
-                model_storage = Path(instance.config.custom_storage_path).expanduser().resolve()
+                user_path = Path(instance.config.custom_storage_path).expanduser().resolve()
+                
+                # Security: Ensure path is within safe base directory to prevent path traversal
+                try:
+                    # Check if resolved path is within safe base directory
+                    user_path.relative_to(SAFE_BASE_DIR)
+                except ValueError:
+                    # Path is outside safe directory - use default instead
+                    logger.warning(
+                        f"Custom storage path '{instance.config.custom_storage_path}' is outside safe directory. "
+                        f"Using default path instead."
+                    )
+                    model_storage = SAFE_BASE_DIR / "models" / instance.config.name
+                else:
+                    model_storage = user_path
             else:
                 # Default: persist models to host filesystem
                 # Models are stored in ~/.ollama-orchestrator/models/{instance_name}/
-                model_storage = Path.home() / ".ollama-orchestrator" / "models" / instance.config.name
+                model_storage = SAFE_BASE_DIR / "models" / instance.config.name
             
             model_storage.mkdir(parents=True, exist_ok=True)
             
