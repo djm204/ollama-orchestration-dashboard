@@ -92,20 +92,67 @@ async def create_dataset(
     description: Optional[str] = Form(None),
     file: UploadFile = File(...)
 ):
-    """Upload a new dataset"""
+    """Upload a new dataset with security validation"""
+    import os
+    from pathlib import Path
+    
+    # Security: File size limit (100MB default)
+    MAX_FILE_SIZE = int(os.getenv("MAX_DATASET_FILE_SIZE", str(100 * 1024 * 1024)))  # 100MB
+    ALLOWED_EXTENSIONS = {'.txt', '.jsonl', '.json', '.csv', '.tsv'}
+    
     try:
+        # Read file content
         file_content = await file.read()
+        
+        # Security: Validate file size
+        if len(file_content) > MAX_FILE_SIZE:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"File too large. Maximum size: {MAX_FILE_SIZE / (1024*1024):.1f}MB"
+            )
+        
+        # Security: Validate file extension
+        original_filename = file.filename or "dataset.txt"
+        file_ext = Path(original_filename).suffix.lower()
+        if file_ext not in ALLOWED_EXTENSIONS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid file type '{file_ext}'. Allowed extensions: {', '.join(ALLOWED_EXTENSIONS)}"
+            )
+        
+        # Security: Sanitize filename to prevent path traversal
+        # Remove any path components and dangerous characters
+        safe_filename = "".join(
+            c for c in Path(original_filename).name 
+            if c.isalnum() or c in "._-"
+        )
+        if not safe_filename or safe_filename.startswith('.'):
+            safe_filename = f"dataset{file_ext}"
+        
+        # Security: Validate name field
+        if not name or len(name) > 100:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Dataset name must be between 1 and 100 characters"
+            )
+        
         dataset = await TrainingService.create_dataset(
             name=name,
-            filename=file.filename or "dataset.txt",
+            filename=safe_filename,
             file_content=file_content,
             description=description
         )
         return dataset
+    except HTTPException:
+        raise
     except Exception as e:
+        # Security: Don't expose internal error details
+        import logging
+        logger = logging.getLogger(__name__)
+        logger.error(f"Failed to upload dataset: {e}", exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to upload dataset: {str(e)}"
+            detail="Failed to upload dataset. Please check the file and try again."
         )
 
 
