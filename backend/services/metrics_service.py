@@ -56,7 +56,7 @@ class MetricsService:
     
     @classmethod
     async def _get_container_metrics(cls, instance: Instance) -> Dict[str, Any]:
-        """Get Docker container resource metrics"""
+        """Get Docker container resource metrics with accurate calculations"""
         try:
             from services.orchestration_service import OrchestrationService
             if not OrchestrationService.is_available():
@@ -73,50 +73,118 @@ class MetricsService:
                 container = client.containers.get(container_name)
                 stats = container.stats(stream=False)
                 
-                # Calculate CPU usage
-                cpu_delta = stats['cpu_stats']['cpu_usage']['total_usage'] - stats['precpu_stats']['cpu_usage']['total_usage']
-                system_delta = stats['cpu_stats']['system_cpu_usage'] - stats['precpu_stats']['system_cpu_usage']
+                # Calculate CPU usage - improved accuracy
                 cpu_percent = 0.0
-                if system_delta > 0:
-                    cpu_percent = (cpu_delta / system_delta) * len(stats['cpu_stats']['cpu_usage']['percpu_usage']) * 100
+                try:
+                    cpu_stats = stats.get('cpu_stats', {})
+                    precpu_stats = stats.get('precpu_stats', {})
+                    
+                    cpu_usage = cpu_stats.get('cpu_usage', {})
+                    precpu_usage = precpu_stats.get('cpu_usage', {})
+                    
+                    # Get CPU deltas
+                    cpu_delta = cpu_usage.get('total_usage', 0) - precpu_usage.get('total_usage', 0)
+                    system_cpu_usage = cpu_stats.get('system_cpu_usage', 0)
+                    presystem_cpu_usage = precpu_stats.get('system_cpu_usage', 0)
+                    system_delta = system_cpu_usage - presystem_cpu_usage
+                    
+                    # Get number of CPUs
+                    # Try to get from online_cpus first (more accurate)
+                    num_cpus = cpu_stats.get('online_cpus', 0)
+                    if num_cpus == 0:
+                        # Fall back to counting per-CPU usage array
+                        percpu_usage = cpu_usage.get('percpu_usage', [])
+                        if percpu_usage:
+                            num_cpus = len(percpu_usage)
+                        else:
+                            # Last resort: use system CPU count
+                            num_cpus = psutil.cpu_count() or 1
+                    
+                    # Calculate CPU percentage
+                    if system_delta > 0 and num_cpus > 0:
+                        cpu_percent = (cpu_delta / system_delta) * num_cpus * 100.0
+                        # Ensure CPU percent is within bounds
+                        cpu_percent = max(0.0, min(100.0, cpu_percent))
+                except (KeyError, TypeError, ZeroDivisionError) as e:
+                    logger.warning(f"Failed to calculate CPU usage: {e}")
+                    cpu_percent = 0.0
                 
-                # Memory usage
-                memory_usage = stats['memory_stats'].get('usage', 0)
-                memory_limit = stats['memory_stats'].get('limit', 0)
-                memory_percent = (memory_usage / memory_limit * 100) if memory_limit > 0 else 0
+                # Memory usage - with validation
+                memory_stats = stats.get('memory_stats', {})
+                memory_usage = memory_stats.get('usage', 0)
+                memory_limit = memory_stats.get('limit', 0)
                 
-                # Network stats
-                networks = stats.get('networks', {})
-                network_rx = sum(net.get('rx_bytes', 0) for net in networks.values())
-                network_tx = sum(net.get('tx_bytes', 0) for net in networks.values())
+                # Handle cases where limit might be 0 (unlimited)
+                if memory_limit == 0:
+                    # Try to get from host memory
+                    try:
+                        memory_limit = psutil.virtual_memory().total
+                    except:
+                        memory_limit = 0
                 
-                # Block I/O
-                io_stats = stats.get('blkio_stats', {}).get('io_service_bytes_recursive', [])
-                read_bytes = sum(item.get('value', 0) for item in io_stats if item.get('op') == 'Read')
-                write_bytes = sum(item.get('value', 0) for item in io_stats if item.get('op') == 'Write')
+                memory_percent = 0.0
+                if memory_limit > 0:
+                    memory_percent = (memory_usage / memory_limit) * 100.0
+                    memory_percent = max(0.0, min(100.0, memory_percent))
+                
+                # Network stats - handle missing networks gracefully
+                network_rx = 0
+                network_tx = 0
+                try:
+                    networks = stats.get('networks', {})
+                    if networks:
+                        network_rx = sum(int(net.get('rx_bytes', 0)) for net in networks.values())
+                        network_tx = sum(int(net.get('tx_bytes', 0)) for net in networks.values())
+                except (KeyError, TypeError, ValueError) as e:
+                    logger.debug(f"Failed to get network stats: {e}")
+                
+                # Block I/O - improved handling
+                read_bytes = 0
+                write_bytes = 0
+                try:
+                    blkio_stats = stats.get('blkio_stats', {})
+                    io_service_bytes = blkio_stats.get('io_service_bytes_recursive', [])
+                    
+                    for item in io_service_bytes:
+                        op = item.get('op', '')
+                        value = item.get('value', 0)
+                        if op == 'Read':
+                            read_bytes += int(value)
+                        elif op == 'Write':
+                            write_bytes += int(value)
+                except (KeyError, TypeError, ValueError) as e:
+                    logger.debug(f"Failed to get I/O stats: {e}")
+                
+                # Process count
+                pids = 0
+                try:
+                    pids_stats = stats.get('pids_stats', {})
+                    pids = int(pids_stats.get('current', 0))
+                except (KeyError, TypeError, ValueError):
+                    pass
                 
                 return {
                     "container": {
                         "cpu_percent": round(cpu_percent, 2),
-                        "memory_usage_bytes": memory_usage,
-                        "memory_limit_bytes": memory_limit,
+                        "memory_usage_bytes": int(memory_usage),
+                        "memory_limit_bytes": int(memory_limit),
                         "memory_percent": round(memory_percent, 2),
-                        "network_rx_bytes": network_rx,
-                        "network_tx_bytes": network_tx,
-                        "disk_read_bytes": read_bytes,
-                        "disk_write_bytes": write_bytes,
-                        "pids": stats.get('pids_stats', {}).get('current', 0)
+                        "network_rx_bytes": int(network_rx),
+                        "network_tx_bytes": int(network_tx),
+                        "disk_read_bytes": int(read_bytes),
+                        "disk_write_bytes": int(write_bytes),
+                        "pids": pids
                     }
                 }
             except docker.errors.NotFound:
                 return {"container": {"error": "Container not found"}}
         except Exception as e:
-            logger.error(f"Failed to get container metrics: {e}")
+            logger.error(f"Failed to get container metrics: {e}", exc_info=True)
             return {"container": {"error": str(e)}}
     
     @classmethod
     async def _get_ollama_metrics(cls, instance_url: str) -> Dict[str, Any]:
-        """Get metrics from Ollama API"""
+        """Get metrics from Ollama API with improved error handling"""
         try:
             async with httpx.AsyncClient(timeout=5.0) as client:
                 # Try to get version info
@@ -130,27 +198,52 @@ class MetricsService:
                                 "modelfile_version": version_data.get("modelfile_version", "unknown")
                             }
                         }
-                except:
-                    pass
+                    else:
+                        logger.debug(f"Ollama version endpoint returned status {version_response.status_code}")
+                except httpx.TimeoutException:
+                    logger.debug(f"Timeout connecting to Ollama at {instance_url}")
+                except httpx.ConnectError:
+                    logger.debug(f"Connection error to Ollama at {instance_url}")
+                except Exception as e:
+                    logger.debug(f"Failed to get Ollama version: {e}")
                 
-                return {"ollama": {"version": "unknown"}}
+                return {"ollama": {"version": "unknown", "status": "unreachable"}}
         except Exception as e:
             logger.error(f"Failed to get Ollama metrics: {e}")
             return {"ollama": {"error": str(e)}}
     
     @classmethod
     async def _get_model_metrics(cls, instance_url: str) -> List[Dict[str, Any]]:
-        """Get metrics about models in the instance"""
+        """Get metrics about models in the instance with validation"""
         try:
             models = await OllamaService.list_models(instance_url)
-            return [
-                {
-                    "name": model.get("name", ""),
-                    "size_bytes": model.get("size", 0),
-                    "modified_at": model.get("modified_at", "")
-                }
-                for model in models
-            ]
+            model_metrics = []
+            for model in models:
+                try:
+                    name = model.get("name", "")
+                    size = model.get("size", 0)
+                    modified_at = model.get("modified_at", "")
+                    
+                    # Validate and convert size to int
+                    if isinstance(size, str):
+                        try:
+                            size = int(size)
+                        except ValueError:
+                            size = 0
+                    else:
+                        size = int(size) if size else 0
+                    
+                    if name:  # Only include models with valid names
+                        model_metrics.append({
+                            "name": name,
+                            "size_bytes": max(0, size),  # Ensure non-negative
+                            "modified_at": modified_at or ""
+                        })
+                except (KeyError, TypeError, ValueError) as e:
+                    logger.debug(f"Failed to parse model data: {e}")
+                    continue
+            
+            return model_metrics
         except Exception as e:
             logger.error(f"Failed to get model metrics: {e}")
             return []
@@ -202,26 +295,84 @@ class MetricsService:
     
     @classmethod
     async def get_system_resources(cls) -> Dict[str, Any]:
-        """Get system resource availability"""
+        """Get system resource availability with accurate metrics"""
         try:
             is_wsl2 = cls._is_wsl2()
             
-            # CPU
-            cpu_percent = psutil.cpu_percent(interval=0.1)
-            cpu_count = psutil.cpu_count()
-            cpu_freq = psutil.cpu_freq()
+            # CPU - use proper interval for accurate measurement
+            cpu_percent = 0.0
+            cpu_count = 0
+            cpu_freq_mhz = None
+            try:
+                # First call returns None, second call gives accurate reading
+                psutil.cpu_percent(interval=0.1)
+                cpu_percent = psutil.cpu_percent(interval=0.1)
+                cpu_percent = max(0.0, min(100.0, cpu_percent))  # Ensure bounds
+                
+                cpu_count = psutil.cpu_count(logical=True) or 1
+                cpu_freq = psutil.cpu_freq()
+                if cpu_freq and cpu_freq.current:
+                    cpu_freq_mhz = round(cpu_freq.current, 2)
+            except Exception as e:
+                logger.warning(f"Failed to get CPU metrics: {e}")
             
-            # Memory
-            memory = psutil.virtual_memory()
-            swap = psutil.swap_memory()
+            # Memory - with validation
+            memory_total = 0
+            memory_available = 0
+            memory_used = 0
+            memory_percent = 0.0
+            try:
+                memory = psutil.virtual_memory()
+                memory_total = int(memory.total)
+                memory_available = int(memory.available)
+                memory_used = int(memory.used)
+                memory_percent = max(0.0, min(100.0, memory.percent))
+            except Exception as e:
+                logger.warning(f"Failed to get memory metrics: {e}")
+            
+            # Swap - with validation
+            swap_total = 0
+            swap_used = 0
+            swap_percent = 0.0
+            try:
+                swap = psutil.swap_memory()
+                swap_total = int(swap.total)
+                swap_used = int(swap.used)
+                swap_percent = max(0.0, min(100.0, swap.percent))
+            except Exception as e:
+                logger.warning(f"Failed to get swap metrics: {e}")
             
             # Get all disks (including Windows drives if in WSL2)
             all_disks = cls._get_all_disks()
-            # Primary disk (root filesystem)
-            primary_disk = psutil.disk_usage('/')
             
-            # Network
-            net_io = psutil.net_io_counters()
+            # Primary disk (root filesystem) - with error handling
+            primary_disk_total = 0
+            primary_disk_used = 0
+            primary_disk_free = 0
+            primary_disk_percent = 0.0
+            try:
+                primary_disk = psutil.disk_usage('/')
+                primary_disk_total = int(primary_disk.total)
+                primary_disk_used = int(primary_disk.used)
+                primary_disk_free = int(primary_disk.free)
+                primary_disk_percent = max(0.0, min(100.0, primary_disk.percent))
+            except Exception as e:
+                logger.warning(f"Failed to get primary disk metrics: {e}")
+            
+            # Network - with validation
+            network_bytes_sent = 0
+            network_bytes_recv = 0
+            network_packets_sent = 0
+            network_packets_recv = 0
+            try:
+                net_io = psutil.net_io_counters()
+                if net_io:
+                    network_bytes_sent = int(net_io.bytes_sent)
+                    network_bytes_recv = int(net_io.bytes_recv)
+                    network_packets_sent = int(net_io.packets_sent)
+                    network_packets_recv = int(net_io.packets_recv)
+            except Exception as e:
+                logger.warning(f"Failed to get network metrics: {e}")
             
             # GPU (if available)
             gpu_info = cls._get_gpu_info()
@@ -230,31 +381,22 @@ class MetricsService:
             wsl2_memory_limit = None
             if is_wsl2:
                 try:
-                    # Check .wslconfig or try to get from /proc/meminfo
-                    # WSL2 might show host memory in some cases, but usually limited
-                    # Try to read from Windows if possible
-                    import subprocess
-                    # Try wsl.exe to get host info (if available)
-                    try:
-                        result = subprocess.run(
-                            ['wsl.exe', '--', 'cat', '/proc/meminfo'],
-                            capture_output=True,
-                            text=True,
-                            timeout=2
-                        )
-                    except:
-                        # Try reading /proc/meminfo directly
-                        with open('/proc/meminfo', 'r') as f:
-                            meminfo = f.read()
-                            # Look for MemTotal
-                            for line in meminfo.split('\n'):
-                                if line.startswith('MemTotal:'):
-                                    # This is usually the WSL2 allocated memory
-                                    parts = line.split()
-                                    if len(parts) >= 2:
+                    # Try reading /proc/meminfo directly
+                    with open('/proc/meminfo', 'r') as f:
+                        meminfo = f.read()
+                        # Look for MemTotal
+                        for line in meminfo.split('\n'):
+                            if line.startswith('MemTotal:'):
+                                # This is usually the WSL2 allocated memory
+                                parts = line.split()
+                                if len(parts) >= 2:
+                                    try:
                                         wsl2_memory_limit = int(parts[1]) * 1024  # Convert from KB to bytes
-                except:
-                    pass
+                                    except ValueError:
+                                        pass
+                                break
+                except (FileNotFoundError, PermissionError, ValueError) as e:
+                    logger.debug(f"Could not read WSL2 memory limit: {e}")
             
             result = {
                 "timestamp": datetime.utcnow().isoformat(),
@@ -262,49 +404,49 @@ class MetricsService:
                 "cpu": {
                     "percent": round(cpu_percent, 2),
                     "count": cpu_count,
-                    "frequency_mhz": round(cpu_freq.current, 2) if cpu_freq else None,
-                    "available_percent": round(100 - cpu_percent, 2)
+                    "frequency_mhz": cpu_freq_mhz,
+                    "available_percent": round(max(0.0, 100.0 - cpu_percent), 2)
                 },
                 "memory": {
-                    "total_bytes": memory.total,
-                    "available_bytes": memory.available,
-                    "used_bytes": memory.used,
-                    "percent": round(memory.percent, 2),
-                    "available_percent": round(100 - memory.percent, 2),
+                    "total_bytes": memory_total,
+                    "available_bytes": memory_available,
+                    "used_bytes": memory_used,
+                    "percent": round(memory_percent, 2),
+                    "available_percent": round(max(0.0, 100.0 - memory_percent), 2),
                     "wsl2_limit_bytes": wsl2_memory_limit
                 },
                 "swap": {
-                    "total_bytes": swap.total,
-                    "used_bytes": swap.used,
-                    "percent": round(swap.percent, 2),
-                    "available_bytes": swap.total - swap.used
+                    "total_bytes": swap_total,
+                    "used_bytes": swap_used,
+                    "percent": round(swap_percent, 2),
+                    "available_bytes": max(0, swap_total - swap_used)
                 },
                 "disk": {
-                    "total_bytes": primary_disk.total,
-                    "used_bytes": primary_disk.used,
-                    "free_bytes": primary_disk.free,
-                    "percent": round(primary_disk.percent, 2),
-                    "available_percent": round(100 - primary_disk.percent, 2),
+                    "total_bytes": primary_disk_total,
+                    "used_bytes": primary_disk_used,
+                    "free_bytes": primary_disk_free,
+                    "percent": round(primary_disk_percent, 2),
+                    "available_percent": round(max(0.0, 100.0 - primary_disk_percent), 2),
                     "mountpoint": "/"
                 },
                 "all_disks": all_disks,
                 "network": {
-                    "bytes_sent": net_io.bytes_sent,
-                    "bytes_recv": net_io.bytes_recv,
-                    "packets_sent": net_io.packets_sent,
-                    "packets_recv": net_io.packets_recv
+                    "bytes_sent": network_bytes_sent,
+                    "bytes_recv": network_bytes_recv,
+                    "packets_sent": network_packets_sent,
+                    "packets_recv": network_packets_recv
                 },
                 "gpu": gpu_info
             }
             
             return result
         except Exception as e:
-            logger.error(f"Failed to get system resources: {e}")
-            return {"error": str(e)}
+            logger.error(f"Failed to get system resources: {e}", exc_info=True)
+            return {"error": str(e), "timestamp": datetime.utcnow().isoformat()}
     
     @classmethod
     def _get_gpu_info(cls) -> Dict[str, Any]:
-        """Get GPU information if available"""
+        """Get GPU information if available with improved parsing"""
         try:
             import subprocess
             # Try nvidia-smi
@@ -316,23 +458,42 @@ class MetricsService:
                 timeout=5
             )
             
-            if result.returncode == 0:
+            if result.returncode == 0 and result.stdout:
                 gpus = []
                 for line in result.stdout.strip().split('\n'):
-                    if line:
+                    if line and line.strip():
                         parts = [p.strip() for p in line.split(',')]
                         if len(parts) >= 6:
-                            gpus.append({
-                                "name": parts[0],
-                                "memory_total_mb": int(parts[1]) if parts[1].isdigit() else 0,
-                                "memory_used_mb": int(parts[2]) if parts[2].isdigit() else 0,
-                                "memory_free_mb": int(parts[3]) if parts[3].isdigit() else 0,
-                                "utilization_percent": int(parts[4]) if parts[4].isdigit() else 0,
-                                "temperature_c": int(parts[5]) if parts[5].isdigit() else 0
-                            })
-                return {"available": True, "count": len(gpus), "gpus": gpus}
-        except (FileNotFoundError, subprocess.TimeoutExpired):
+                            try:
+                                # Parse numeric values more robustly
+                                def safe_int(value: str) -> int:
+                                    """Safely parse integer, handling various formats"""
+                                    try:
+                                        # Remove any non-numeric characters except minus
+                                        cleaned = ''.join(c for c in value if c.isdigit() or c == '-')
+                                        return int(cleaned) if cleaned else 0
+                                    except (ValueError, TypeError):
+                                        return 0
+                                
+                                gpus.append({
+                                    "name": parts[0] or "Unknown GPU",
+                                    "memory_total_mb": safe_int(parts[1]),
+                                    "memory_used_mb": safe_int(parts[2]),
+                                    "memory_free_mb": safe_int(parts[3]),
+                                    "utilization_percent": max(0, min(100, safe_int(parts[4]))),  # Bound 0-100
+                                    "temperature_c": safe_int(parts[5])
+                                })
+                            except (ValueError, IndexError) as e:
+                                logger.debug(f"Failed to parse GPU line '{line}': {e}")
+                                continue
+                
+                if gpus:
+                    return {"available": True, "count": len(gpus), "gpus": gpus}
+        except FileNotFoundError:
+            # nvidia-smi not found, no GPUs available
             pass
+        except subprocess.TimeoutExpired:
+            logger.debug("GPU detection timed out")
         except Exception as e:
             logger.debug(f"GPU detection failed: {e}")
         
